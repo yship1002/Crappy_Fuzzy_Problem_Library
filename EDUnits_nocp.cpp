@@ -1,603 +1,225 @@
 #include "EDUnits_nocp.h"
 
-#include <vector>
+#include <algorithm>
 #include <cmath>
+#include <vector>
+
+// Port of scenario_model (hs=False) of EDUnits_nocp_rcf6.py: three ED units in series with recycle.
+// First stage y = (rec1, cf1, rec2, cf2, rec3, cf3). Scenario s = unit s: it carries the whole network in (rec, cf)
+// and every equation and bound of its own unit. The h_s term is added by the solver, not here.
+// Flows are in L/s (= kg/s), concentrations in mol/m3, unit flows in the model's ND units.
+namespace {
+
+const double MN=14.0067, MW=18.01528;                    // g/mol
+const double CELLS=500.0, FAR=96485.3321, RT=8.314*298.15;
+const double VSALT=14*0.018/1000+53.491*0.001/1000;      // m3 moved per mol of salt
+const double KD=1e-12/0.00011+1e-12/0.000105;            // salt back-diffusion, m/s
+const double KW=(7.79e-11+6.29e-11)/3600*2*RT;           // osmosis, m4/(mol s)
+const double RMEM=2.5e-4+1.8e-4, KCOND=149.6e-4;
+const double KE=0.08147*24e-3*7*365;                     // opex1 = KE (V_blank + 500 V) I
+const double CAPX=6800+2*100*(CELLS-2);
+const double VNO=2*0.9*RT/FAR;                           // non-ohmic volts per ln(cC/cD)
+const double SF=5.388e-6, SC=396.7;                      // flow and concentration scale factors
+const double ND=500*SF*1000;                             // L/s of a whole unit per ND flow unit
+const double KE2=0.08147*24e-3*CELLS*7*365;              // pumping cost factor
+
+double conc_at(double mgl){ const double r=mgl*MW/MN/1e6; return r*1e6/(MN*r+MW); }
+
+const double FLOW_FEED=192555.0/(1000.0*24*60*60);       // m3/s
+const double N_FEED=FLOW_FEED*1366.0/MN;                 // mol/s
+const double M_FEED=FLOW_FEED*1000.0*1000.0/1000.0;      // kg/s
+const double C_DIL_MAX=conc_at(400), C_CONC_MIN=conc_at(30000), C_CAP=conc_at(40000);
+const double N_MIN=N_FEED-C_DIL_MAX*M_FEED/1000.0;       // least N that has to reach conc3 (mol/s)
+const double CUR=2*std::sqrt(CAPX*KE*(CELLS*RMEM+2.5e-5)); // cost per ampere, at the best width
+const double KAPPA=CUR*FAR/(0.9*CELLS);                  // cost per mol/s of salt moved
+const double M_MAX=(MN*10+MW*500)/1000;                  // kg/s
+
+// second stage layout: NET network variables, then LOC variables of one unit
+enum { ICF=0, Q=3, NIN=6, MIN=9, CIN=12, MV=15, NET=18 };
+enum { I_=0, SPLIT, WID, HC, HD, QC, QD, CC, CD, LL, VV, RESC, RESD, CAPEX, OPEX1, OPEX2,
+       W2, JJ, SALT, QIC, QID, AC, AD, KC, KD_, LOC };
+
+double nlo(int t){ return t==0 ? N_FEED : N_MIN; }
+
+std::vector<mc::Interval> networkBounds(const std::vector<mc::Interval>& y){
+    std::vector<mc::Interval> b(NET);
+    for (int t=0;t<3;t++){
+        const mc::Interval rec=y[2*t], cf=y[2*t+1];
+        b[ICF+t]=mc::Interval(1/cf.u(),1/cf.l());
+        b[Q+t]=mc::Interval(std::max(0.1,rec.l()/cf.u()),std::min(1.0,rec.u()/cf.l())); // flowSplit >= 0.1, water only enters the concentrate
+        b[NIN+t]=mc::Interval(nlo(t),10);
+        b[MIN+t]=mc::Interval(t==0 ? M_FEED : MN*N_MIN/1000,M_MAX);
+        b[CIN+t]=mc::Interval(1000*nlo(t)/M_MAX,C_CAP);
+        b[MV+t]=mc::Interval(0,1);
+    }
+    return b;
+}
+
+std::vector<mc::Interval> unitBounds(){
+    std::vector<mc::Interval> b(LOC);
+    b[I_]=mc::Interval(1,200);          b[SPLIT]=mc::Interval(0.1,1);    b[WID]=mc::Interval(0.01,10);
+    b[HC]=mc::Interval(0.001,0.01);     b[HD]=mc::Interval(0.001,0.01);
+    b[QC]=mc::Interval(1e-3,100);       b[QD]=mc::Interval(1e-3,10);
+    b[CC]=mc::Interval(1e-3*SC,100*SC); b[CD]=mc::Interval(1e-3*SC,100*SC);
+    b[LL]=mc::Interval(2e-4/VNO,0.5/VNO);
+    b[VV]=mc::Interval(0,5);            b[RESC]=mc::Interval(1e-6,1e-2); b[RESD]=mc::Interval(1e-6,1e-2);
+    b[CAPEX]=mc::Interval(0,1e6);       b[OPEX1]=mc::Interval(0,1e6);    b[OPEX2]=mc::Interval(0,1e6);
+    b[W2]=mc::Interval(1e-4,100);       b[JJ]=mc::Interval(0.01,5/RMEM);
+    b[SALT]=mc::Interval(0,200*CELLS*0.9/FAR);
+    b[QIC]=mc::Interval(0,M_MAX/ND);    b[QID]=mc::Interval(0,M_MAX/ND);
+    b[AC]=mc::Interval(5e-4,100);       b[AD]=mc::Interval(5e-4,10);
+    b[KC]=mc::Interval(0.1,1);          b[KD_]=mc::Interval(0.1,1);       // 1/(1000 h)
+    return b;
+}
+
+struct Rows { // every row is g <= 0
+    std::vector<mc::FFVar>& g;
+    void le(const mc::FFVar& e){ g.push_back(e); }
+    void eq(const mc::FFVar& e){ g.push_back(e); g.push_back(-e); }
+};
+
+// y: first stage, x: network variables (NET of them)
+void addNetwork(const mc::FFVar* y,const mc::FFVar* x,Rows& r){
+    for (int t=0;t<3;t++){
+        const mc::FFVar &rec=y[2*t], &cf=y[2*t+1], &icf=x[ICF+t], &q=x[Q+t], &n=x[NIN+t], &M=x[MIN+t], &c=x[CIN+t], &mv=x[MV+t];
+        r.eq(icf*cf-1.0);
+        r.eq(q-rec*icf);
+        r.eq(c*M-1000.0*n);
+        r.le(cf*c-C_CAP);
+        r.eq(mv*(1.0-VSALT*c)-n*rec*(1.0-icf));
+        // stream bounds of the original model (N in [1e-5, 10], W in [1e-5, 500])
+        for (int out=0;out<2;out++){
+            const mc::FFVar share_n= out==0 ? rec : 1.0-rec;
+            const mc::FFVar share_m= out==0 ? q : 1.0-q;
+            r.le(1e-5-n*share_n);
+            r.le(M*share_m-MN*n*share_n/1000.0-MW*500/1000);
+        }
+        r.le(M-MN*n/1000.0-MW*500/1000); // inlet water <= 500
+    }
+    for (int k=0;k<2;k++){ // x1 = feed + (1-s2) x2, x2 = s1 x1 + (1-s3) x3, x3 = s2 x2
+        const int base= k==0 ? NIN : MIN;
+        const double feed= k==0 ? N_FEED : M_FEED;
+        const mc::FFVar s1= k==0 ? y[0] : x[Q+0], s2= k==0 ? y[2] : x[Q+1], s3= k==0 ? y[4] : x[Q+2];
+        r.eq(x[base+0]-feed-(1.0-s2)*x[base+1]);
+        r.eq(x[base+1]-s1*x[base+0]-(1.0-s3)*x[base+2]);
+        r.eq(x[base+2]-s2*x[base+1]);
+    }
+    r.le(x[CIN+0]*(1.0-y[0])-C_DIL_MAX*(1.0-x[Q+0]));   // purity of dil1
+    r.le(C_CONC_MIN-y[5]*x[CIN+2]);                       // purity of conc3
+}
+
+// unit t: u = its LOC variables; returns its cost
+mc::FFVar addUnit(int t,const mc::FFVar* y,const mc::FFVar* x,const mc::FFVar* u,Rows& r){
+    const mc::FFVar &rec=y[2*t], &cf=y[2*t+1], &q=x[Q+t], &n=x[NIN+t], &M=x[MIN+t], &c=x[CIN+t];
+    const mc::FFVar &I=u[I_], &split=u[SPLIT], &w=u[WID], &hc=u[HC], &hd=u[HD], &Qc=u[QC], &Qd=u[QD], &cc=u[CC], &cd=u[CD],
+        &L=u[LL], &V=u[VV], &resc=u[RESC], &resd=u[RESD], &capex=u[CAPEX], &opex1=u[OPEX1], &opex2=u[OPEX2],
+        &w2=u[W2], &J=u[JJ], &salt=u[SALT], &qic=u[QIC], &qid=u[QID], &ac=u[AC], &ad=u[AD], &kc=u[KC], &kd=u[KD_];
+    const mc::FFVar avg_c=(cc+c)/2.0, avg_d=(cd+c)/2.0, dC=(cc-cd)/2.0;
+    // outlets in terms of y
+    r.eq(cc-cf*c);
+    r.eq(cd*(1.0-q)-c*(1.0-rec));
+    r.eq(Qc*ND-q*M);
+    r.eq(Qd*ND-(1.0-q)*M);
+    // flows into the channels
+    r.eq(qic*ND-split*M);
+    r.eq(qid*ND-(M-split*M));
+    // component and volume balances (the dilute ones follow from these)
+    r.eq(w2-pow(w,2));
+    r.eq(salt-CELLS*0.9/FAR*I+CELLS*KD*dC*w2);
+    r.eq(salt-n*rec+split*n);
+    r.eq(Qc*ND-qic*ND-1000*VSALT*salt-1000*CELLS*KW*dC*w2);
+    // resistances, voltage, costs (small equations are multiplied up: the solver tolerances are 1e-4)
+    r.eq(1000.0*(resc*KCOND*avg_c-hc));
+    r.eq(1000.0*(resd*KCOND*avg_d-hd));
+    r.eq(avg_c-avg_d*exp(L));
+    r.eq(J*w2-I);
+    r.eq(V-VNO*L-(resc+resd+RMEM)*J);
+    r.eq(capex-CAPX*w2);
+    r.eq(opex1-KE*(2.5e-5*J+CELLS*V)*I);
+    // pumping cost
+    r.eq(ac-(Qc+qic)/2.0);
+    r.eq(ad-(Qd+qid)/2.0);
+    r.eq(kc*hc*1000.0-1.0);
+    r.eq(kd*hd*1000.0-1.0);
+    r.eq(opex2-KE2*1e9*(0.175*SF*SF*pow(ac,2)*pow(kc,3)
+                        +26125*std::pow(2e6,-0.37)*std::pow(SF,2.63)*exp(2.63*log(ad)-0.63*log(w))*pow(kd,3)));
+    // implied by the equations above (nothing is cut off)
+    const mc::FFVar volt=KE*CELLS*VNO*L*I;
+    r.le(x[MV+t]-salt);
+    r.le(CUR*I+volt-capex-opex1-opex2);
+    r.le(KAPPA*salt+volt-capex-opex1-opex2);
+    // the objective must be a new DAG node: generateLP takes the LAST relaxation variable as the objective, so the
+    // sum capex+opex1+opex2 must not appear in any row
+    return capex+opex1+opex2;
+}
+
+} // namespace
 
 EDUnits_nocp::EDUnits_nocp(BranchingStrategy branchingStrategy) : STModel() {
     this->branching_strategy = branchingStrategy;
-    this->scenario_names = {
-        ScenarioNames::SCENARIO1,
-        ScenarioNames::SCENARIO2,
-        ScenarioNames::SCENARIO3
-    };
+    this->scenario_names = {ScenarioNames::SCENARIO1, ScenarioNames::SCENARIO2, ScenarioNames::SCENARIO3};
     this->scenario_name = ScenarioNames::SCENARIO1;
     this->probability = 1.0;
 
-
-    
-    // this->first_stage_IX = {
-    //     mc::Interval(0.22127813805576163,0.22127813805576163), // molNStream1
-    //     mc::Interval(123.68614070039585,123.68614070039585), // molWStream1
-    //     mc::Interval(0.0614799524242567,0.0614799524242567), // molNStream2
-    //     mc::Interval(119.50012012314487,119.50012012314487), // molWStream2
-    //     mc::Interval(0.15979818563150497,0.15979818563150497), // molNStream3
-    //     mc::Interval(4.1860205772510195,4.1860205772510195), // molWStream3
-    //     mc::Interval(0.19506277837138206,0.19506277837138206), // molNStream4
-    //     mc::Interval(5.155969090629074,5.155969090629074), // molWStream4
-    //     mc::Interval(0.1911327814433188,0.1911327814433188), // molNStream5
-    //     mc::Interval(5.009484899873909,5.009484899873909), // molWStream5
-    //     mc::Interval(0.0039299969280632285,0.0039299969280632285), // molNStream6
-    //     mc::Interval(0.14648419075516017,0.14648419075516017), // molWStream6
-    //     mc::Interval(0.15586836101209572,0.15586836101209572), // molNStream7
-    //     mc::Interval(4.039536386497317,4.039536386497317), // molWStream7
-    //     mc::Interval(0.03526442043122308,0.03526442043122308), // molNStream8
-    //     mc::Interval(0.9699485133765927,0.9699485133765927) // molWStream8
-    // };
-
+    // root box of (rec, cf): the bounds of const_model, tightened by flowSplit >= 0.1
+    const double n_min_balance=N_MIN; // same number as const_model's n_min
     this->first_stage_IX = {
-        mc::Interval(1e-3, 10),
-        mc::Interval(1e-3, 500),
-        mc::Interval(1e-3, 10),
-        mc::Interval(1e-3, 500),
-        mc::Interval(1e-3, 10),
-        mc::Interval(1e-3, 500),
-        mc::Interval(1e-3, 10),
-        mc::Interval(1e-3, 500),
-        mc::Interval(1e-3, 10),
-        mc::Interval(1e-3, 500),
-        mc::Interval(1e-3, 10),
-        mc::Interval(1e-3, 500),
-        mc::Interval(1e-3, 10),
-        mc::Interval(1e-3, 500),
-        mc::Interval(1e-3, 10),
-        mc::Interval(1e-3, 500)
+        mc::Interval(std::max(n_min_balance/N_FEED,0.1),1), mc::Interval(1,10), // rec1, cf1
+        mc::Interval(std::max(n_min_balance/10,0.1),1),     mc::Interval(1,10), // rec2, cf2
+        mc::Interval(std::max(n_min_balance/10,0.1),1),     mc::Interval(1,10)  // rec3, cf3
     };
-
-
-    this->second_stage_IX = {
-        mc::Interval(200,200),           // current 16
-        mc::Interval(0, 1),           // flowSplit 17
-        mc::Interval(10, 10),          // memLength 18
-        mc::Interval(0.01, 10),         // memWidth 19
-        mc::Interval(0.001, 0.01),     // thicknessConcentrate 20
-        mc::Interval(0.001, 0.01),     // thicknessDilute 21
-        mc::Interval(1e-3, 100),         // flowOutConcentrateND 22
-        mc::Interval(1e-3, 10),         // flowOutDiluteND 23
-        mc::Interval(1e-3, 100),          // concOutConcentrateND 24
-        mc::Interval(1e-3, 100),          // concOutDiluteND 25
-        mc::Interval(0, 5),          // voltCellPair 26
-        mc::Interval(1e-6, 1e-2),       // resConcentrate 27 
-        mc::Interval(1e-6, 1e-2),       // resDilute 28
-        mc::Interval(1e-4, 0.25),       // voltNonOhmicCEM 29
-        mc::Interval(1e-4, 0.25),       // voltNonOhmicAEM 30
-        mc::Interval(0, 1e6),           // capex 31
-        mc::Interval(0, 1e6),           // opex1 32
-        mc::Interval(0, 1e6),           // opex2 33
-        mc::Interval(10, 1e4)           // currentDensity 34
-    };
-    // this->second_stage_IX={
-    //     mc::Interval (1,1), // x[0]
-    //     mc::Interval (0,0.0676825), // x[1]
-    //     mc::Interval (1,1), // x[2]
-    //     mc::Interval (0.0316456,4.00447), // x[3]
-    //     mc::Interval (0.316456,3.16456), // x[4]
-    //     mc::Interval (0.316456,3.16456), // x[5]
-    //     mc::Interval (0.0898193,0.0921745), // x[6]
-    //     mc::Interval (7.99409,7.99409), // x[7]
-    //     mc::Interval (14.611,18.2254), // x[8]
-    //     mc::Interval (0.20766,0.248372), // x[9]
-    //     mc::Interval (0,2), // x[10]
-    //     mc::Interval (0.01,6.94369), // x[11]
-    //     mc::Interval (10.2401,100), // x[12]
-    //     mc::Interval (0.0360134,45.3973), // x[13]
-    //     mc::Interval (0.0360134,45.3973), // x[14]
-    //     mc::Interval (0,0.127779), // x[15]
-    //     mc::Interval (0,0.127071), // x[16]
-    //     mc::Interval (0,0.0202789), // x[17]
-    //     mc::Interval (0.0316456,10.8931), // x[18]
-    // };
-
+    this->second_stage_IX=networkBounds(this->first_stage_IX);
+    const std::vector<mc::Interval> unit=unitBounds();
+    this->second_stage_IX.insert(this->second_stage_IX.end(),unit.begin(),unit.end());
 }
+
 void EDUnits_nocp::buildDAG() {
-    const double numCells = 500.0;
-    const double daysOperation = 7.0 * 365.0;
-    const double rg = 8.314;
-    const double temp = 273.15 + 25.0;
-    const double faraday = 96485.3321;
-    const double molweightN = 14.0067;
-    const double molweightNh4Cl = 53.491;
-    const double thicknessCem = 0.00011;
-    const double thicknessAem = 0.000105;
-    const double permSelCem = 0.9;
-    const double permSelAem = 0.9;
-    const double transCem = 0.95;
-    const double transAem = 0.95;
-    const double transIonConc = 0.491;
-    const double transIonDil = 0.509;
-    const double saltDiffCem = 1e-12;
-    const double saltDiffAem = 1e-12;
-    const double saltDiffConc = 1.84e-9;
-    const double saltDiffDil = 1.84e-9;
-    const double waterPermCem = 7.79e-11 / 3600.0;
-    const double waterPermAem = 6.29e-11 / 3600.0;
-    const double vantHoffNumber = 2.0;
-    const double molweightH20 = 0.018;
-    const double molweightH20gMol = 18.01528;
-    const double densityH2O = 1000.0;
-    const double densityH2OGm3 = 1000.0 * 1000.0;
-    const double densityManure = 1000.0;
-    const double viscosityManure = 1e-3;
-    const double waterTransNumber = 6.0 + 8.0;
-    const double osmoticCoeff = 1.0;
-    const double resBlank = 2.5e-5;
-    const double resCem = 2.5e-4;
-    const double resAem = 1.8e-4;
-    const double conducConcentrate = 149.6e-4;
-    const double conducDilute = 149.6e-4;
-    const double costElec = 0.08147;
+    const auto name=this->scenario_name;
+    const int t=static_cast<int>(name);
+    const int n1=static_cast<int>(this->first_stage_IX.size()), n2=static_cast<int>(this->second_stage_IX.size());
 
-    const double flowFeed = 192555.0 / (1000.0 * 24.0 * 60.0 * 60.0);
-    const double concFeed = 1366.0;
-    const double molNFeed = flowFeed * concFeed / molweightN;
-    const double molWFeed = flowFeed * (densityH2OGm3 - concFeed) / molweightH20gMol;
-
-    const double scaleFacFlowByUnit[4] = {
-        0.0,
-        5.388e-06,
-        5.388e-06,
-        5.388e-06
-    };
-
-    const double scaleFacConcByUnit[4] = {
-        0.0,
-        3.967e+02,
-        3.967e+02,
-        3.967e+02
-    };
-
-
-    // Only build the scenario currently being asked for (this->scenario_name)
-    {
-        const size_t scenarioIndex = std::find(this->scenario_names.begin(), this->scenario_names.end(), this->scenario_name) - this->scenario_names.begin();
-        auto scenarioName = this->scenario_name;
-        const int firstStageCount = static_cast<int>(this->first_stage_IX.size());
-        const int secondStageCount = static_cast<int>(this->second_stage_IX.size());
-        const int nvars = firstStageCount + secondStageCount;
-
-        this->X[scenarioName].resize(nvars);
-        for (int i = 0; i < nvars; ++i) {
-            this->X[scenarioName][i].set(&this->DAG[scenarioName]);
-        }
-
-        auto& vars = this->X[scenarioName];
-
-        // Variable ordering: molNStream1, molWStream1, ..., molNStream8, molWStream8
-        mc::FFVar molNStream1 = vars[0];
-        mc::FFVar molWStream1 = vars[1];
-        mc::FFVar molNStream2 = vars[2];
-        mc::FFVar molWStream2 = vars[3];
-        mc::FFVar molNStream3 = vars[4];
-        mc::FFVar molWStream3 = vars[5];
-        mc::FFVar molNStream4 = vars[6];
-        mc::FFVar molWStream4 = vars[7];
-        mc::FFVar molNStream5 = vars[8];
-        mc::FFVar molWStream5 = vars[9];
-        mc::FFVar molNStream6 = vars[10];
-        mc::FFVar molWStream6 = vars[11];
-        mc::FFVar molNStream7 = vars[12];
-        mc::FFVar molWStream7 = vars[13];
-        mc::FFVar molNStream8 = vars[14];
-        mc::FFVar molWStream8 = vars[15];
-
-        const int secondStageStart = firstStageCount;
-
-        mc::FFVar current = vars[secondStageStart + 0];
-        mc::FFVar flowSplit = vars[secondStageStart + 1];
-        mc::FFVar memLength = vars[secondStageStart + 2];
-        mc::FFVar memWidth = vars[secondStageStart + 3];
-        mc::FFVar thicknessConcentrate = vars[secondStageStart + 4];
-        mc::FFVar thicknessDilute = vars[secondStageStart + 5];
-        mc::FFVar flowOutConcentrateNd = vars[secondStageStart + 6];
-        mc::FFVar flowOutDiluteNd = vars[secondStageStart + 7];
-        mc::FFVar concOutConcentrateNd = vars[secondStageStart + 8];
-        mc::FFVar concOutDiluteNd = vars[secondStageStart + 9];
-        mc::FFVar voltCellPair = vars[secondStageStart + 10];
-        mc::FFVar resConcentrate = vars[secondStageStart + 11];
-        mc::FFVar resDilute = vars[secondStageStart + 12];
-        mc::FFVar voltNonOhmicCem = vars[secondStageStart + 13];
-        mc::FFVar voltNonOhmicAem = vars[secondStageStart + 14];
-        mc::FFVar capex = vars[secondStageStart + 15];
-        mc::FFVar opex1 = vars[secondStageStart + 16];
-        mc::FFVar opex2 = vars[secondStageStart + 17];
-        mc::FFVar currentDensity = vars[secondStageStart + 18];
-
-
-        std::vector<mc::FFVar> constraints;
-        auto addEqualityConstraint = [&](const mc::FFVar& expr) {
-            constraints.push_back(expr);
-            constraints.push_back(-expr);
-        };
-        auto addLessEqualConstraint = [&](const mc::FFVar& expr) {
-            constraints.push_back(expr);
-        };
-
-        const int unitIdx = static_cast<int>(scenarioIndex) + 1;
-        const double scaleFacFlow = scaleFacFlowByUnit[unitIdx];
-        const double scaleFacConc = scaleFacConcByUnit[unitIdx];
-
-        mc::FFVar flowInED, concInED;
-        if (unitIdx == 1) {
-            flowInED = (molNStream1 * molweightN + molWStream1 * molweightH20gMol) / densityH2OGm3;
-            concInED = densityH2OGm3 / (molweightN + molWStream1/molNStream1 * molweightH20gMol);
-        } else if (unitIdx == 2) {
-            flowInED = (molNStream4 * molweightN + molWStream4 * molweightH20gMol) / densityH2OGm3;
-            concInED = molNStream4 * densityH2OGm3 / (molNStream4 * molweightN + molWStream4 * molweightH20gMol);
-        } else {
-            flowInED = (molNStream5 * molweightN + molWStream5 * molweightH20gMol) / densityH2OGm3;
-            concInED = molNStream5 * densityH2OGm3 / (molNStream5 * molweightN + molWStream5 * molweightH20gMol);
-        }
-
-        mc::FFVar flowInConc = flowSplit * flowInED / numCells;
-        mc::FFVar flowInDil = (1.0 - flowSplit) * flowInED / numCells;
-
-
-        mc::FFVar uConc = 0.5 * (flowOutConcentrateNd * scaleFacFlow + flowInConc) / (memWidth * thicknessConcentrate);
-        mc::FFVar uDil = 0.5 * (flowOutDiluteNd * scaleFacFlow + flowInDil) / (memWidth * thicknessDilute);
-
-        mc::FFVar avgConcConc = 0.5 * (concOutConcentrateNd * scaleFacConc + concInED);
-        mc::FFVar avgConcDil = 0.5 * (concOutDiluteNd * scaleFacConc + concInED);
-
-        mc::FFVar condFlux = (transCem - (1.0 - transAem)) * currentDensity / faraday;
-        mc::FFVar diffFluxAem = -(saltDiffAem / thicknessAem) * (avgConcConc - avgConcDil);
-        mc::FFVar diffFluxCem = -(saltDiffCem / thicknessCem) * (avgConcConc - avgConcDil);
-        mc::FFVar fluxIonsTotal = condFlux + diffFluxAem + diffFluxCem;
-
-        mc::FFVar osmWaterFluxAem = waterPermAem * vantHoffNumber * rg * temp * (osmoticCoeff * avgConcConc - osmoticCoeff * avgConcDil);
-        mc::FFVar osmWaterFluxCem = waterPermCem * vantHoffNumber * rg * temp * (osmoticCoeff * avgConcConc - osmoticCoeff * avgConcDil);
-        mc::FFVar eosmWaterFlux = waterTransNumber * fluxIonsTotal * molweightH20 / densityH2O;
-        mc::FFVar fluxWaterTotal = osmWaterFluxAem + osmWaterFluxCem + eosmWaterFlux;
-
-
-
-        addEqualityConstraint(molNStream1 - molNFeed - molNStream6);
-        addEqualityConstraint(molWStream1 - molWFeed - molWStream6);
-        addEqualityConstraint(molNStream4 - molNStream3 - molNStream8);
-        addEqualityConstraint(molWStream4 - molWStream3 - molWStream8);
-
-        addLessEqualConstraint(molNStream2 - 400.0 * (molweightH20gMol / molweightN / 1e6) * molWStream2);
-        addLessEqualConstraint(30000.0 * (molweightH20gMol / molweightN / 1e6) * molWStream7 - molNStream7);
-
-        addLessEqualConstraint((molNStream1 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream1 * molweightH20gMol)/1e5);
-        addLessEqualConstraint((molNStream2 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream2 * molweightH20gMol)/1e5);
-        addLessEqualConstraint((molNStream3 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream3 * molweightH20gMol)/1e5);
-        addLessEqualConstraint((molNStream4 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream4 * molweightH20gMol)/1e5);
-        addLessEqualConstraint((molNStream5 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream5 * molweightH20gMol)/1e5);
-        addLessEqualConstraint((molNStream6 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream6 * molweightH20gMol)/1e5);
-        addLessEqualConstraint((molNStream7 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream7 * molweightH20gMol)/1e5);
-        addLessEqualConstraint((molNStream8 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream8 * molweightH20gMol)/1e5);
-
-        addEqualityConstraint(resConcentrate * conducConcentrate * avgConcConc - thicknessConcentrate);
-        addEqualityConstraint(resDilute * conducDilute * avgConcDil - thicknessDilute);
-
-
-        addEqualityConstraint(exp(voltNonOhmicCem * faraday / (permSelCem * rg * temp)) * avgConcDil - avgConcConc);
-        addEqualityConstraint(exp(voltNonOhmicAem * faraday / (permSelAem * rg * temp)) * avgConcDil - avgConcConc);
-
-
-        addEqualityConstraint(flowOutConcentrateNd - (flowInConc / scaleFacFlow) -
-            (fluxWaterTotal * pow(memWidth, 2.0) / scaleFacFlow) -
-            ((molweightNh4Cl * 0.001 / densityH2O) * fluxIonsTotal * pow(memWidth, 2.0) / scaleFacFlow));
-
-        addEqualityConstraint(flowOutDiluteNd - (flowInDil / scaleFacFlow) +
-            (fluxWaterTotal * pow(memWidth, 2.0) / scaleFacFlow) +
-            ((molweightNh4Cl * 0.001 / densityH2O) * fluxIonsTotal * pow(memWidth, 2.0) / scaleFacFlow));
-
-        addEqualityConstraint((flowOutConcentrateNd * concOutConcentrateNd) -
-            (flowInConc * concInED) / (scaleFacFlow * scaleFacConc) -
-            (fluxIonsTotal * pow(memWidth, 2.0) / (scaleFacFlow * scaleFacConc)));
-
-        addEqualityConstraint((flowOutDiluteNd * concOutDiluteNd) -
-            (flowInDil * concInED) / (scaleFacFlow * scaleFacConc) +
-            fluxIonsTotal * pow(memWidth, 2.0) / (scaleFacFlow * scaleFacConc));
-
-        addEqualityConstraint(
-            voltCellPair - (voltNonOhmicCem + voltNonOhmicAem)
-            - (resConcentrate + resDilute + resCem + resAem) * currentDensity
-        );
-
-        addEqualityConstraint(capex - (6800.0  + 2.0 * 100.0 * (numCells - 2.0)) * pow(memWidth, 2.0));
-
-        addEqualityConstraint(opex1 - costElec * (24.0 * 1e-3) *
-            (resBlank * pow(currentDensity, 2.0) + numCells * voltCellPair*currentDensity) * pow(memWidth, 2.0) * daysOperation);
-
-        mc::FFVar flowOutConc = flowOutConcentrateNd * scaleFacFlow;
-        mc::FFVar flowOutDil = flowOutDiluteNd * scaleFacFlow;
-
-        // addEqualityConstraint(opex2 - costElec * (24.0 * 1e-3) * numCells * daysOperation * (
-        //     175.0 * viscosityManure * pow(memWidth, 2.0) * pow(uConc, 2.0) / thicknessConcentrate
-        //     + 78.70934593096298 * pow(memWidth, 1.37)* pow(uDil, 2.0)
-        //         * pow(flowOutDil + flowInDil, 0.63) / thicknessDilute));
-
-        if (unitIdx == 1) {
-            addEqualityConstraint(molNStream2 - flowOutDiluteNd * (scaleFacFlow * numCells) * concOutDiluteNd * scaleFacConc);
-            addEqualityConstraint(molWStream2 - flowOutDiluteNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutDiluteNd * scaleFacConc * molweightN) / molweightH20gMol);
-            addEqualityConstraint(molNStream3 - flowOutConcentrateNd * (scaleFacFlow * numCells) * concOutConcentrateNd * scaleFacConc);
-            addEqualityConstraint(molWStream3 - flowOutConcentrateNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutConcentrateNd * scaleFacConc * molweightN) / molweightH20gMol);
-        }
-
-        if (unitIdx == 2) {
-            addEqualityConstraint(molNStream5 - flowOutConcentrateNd * (scaleFacFlow * numCells) * concOutConcentrateNd * scaleFacConc);
-            addEqualityConstraint(molWStream5 - flowOutConcentrateNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutConcentrateNd * scaleFacConc * molweightN) / molweightH20gMol);
-            addEqualityConstraint(molNStream6 - flowOutDiluteNd * (scaleFacFlow * numCells) * concOutDiluteNd * scaleFacConc);
-            addEqualityConstraint(molWStream6 - flowOutDiluteNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutDiluteNd * scaleFacConc * molweightN) / molweightH20gMol);
-        }
-
-        if (unitIdx == 3) {
-            addEqualityConstraint(molNStream7 - flowOutConcentrateNd * (scaleFacFlow * numCells) * concOutConcentrateNd * scaleFacConc);
-            addEqualityConstraint(molWStream7 - flowOutConcentrateNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutConcentrateNd * scaleFacConc * molweightN) / molweightH20gMol);
-            addEqualityConstraint(molNStream8 - flowOutDiluteNd * (scaleFacFlow * numCells) * concOutDiluteNd * scaleFacConc);
-            addEqualityConstraint(molWStream8 - flowOutDiluteNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutDiluteNd * scaleFacConc * molweightN) / molweightH20gMol);
-        }
-
-        mc::FFVar objective = this->probability * (capex + opex1 + opex2 );
-
-
-        std::vector<mc::FFVar> functions;
-
-        functions.push_back(objective);
-        functions.insert(functions.end(), constraints.begin(), constraints.end());
-        this->F[scenarioName] = functions;
+    // tighten the icf and q bounds to this (rec, cf) box (implied by their equations)
+    const std::vector<mc::Interval> implied=networkBounds(this->first_stage_IX);
+    for (int k=ICF;k<Q+3;k++){
+        const double lo=std::max(this->second_stage_IX[k].l(),implied[k].l()), up=std::min(this->second_stage_IX[k].u(),implied[k].u());
+        if (lo<=up) this->second_stage_IX[k]=mc::Interval(lo,up);
     }
+
+    this->X[name].resize(n1+n2);
+    for (auto& v : this->X[name]) v.set(&this->DAG[name]);
+    const mc::FFVar* y=this->X[name].data();
+    const mc::FFVar* x=y+n1;
+
+    std::vector<mc::FFVar> g;
+    Rows rows{g};
+    addNetwork(y,x,rows);
+    const mc::FFVar cost=addUnit(t,y,x,x+NET,rows);
+
+    std::vector<mc::FFVar> functions{this->probability*cost};
+    functions.insert(functions.end(),g.begin(),g.end());
+    this->F[name]=functions;
 }
 
+// centralized model (after convertToCentralizedModel): the network of copy 0 and the unit variables of copy t
 void EDUnits_nocp::buildFullModelDAG() {
-    const double numCells = 500.0;
-    const double daysOperation = 7.0 * 365.0;
-    const double rg = 8.314;
-    const double temp = 273.15 + 25.0;
-    const double faraday = 96485.3321;
-    const double molweightN = 14.0067;
-    const double molweightNh4Cl = 53.491;
-    const double thicknessCem = 0.00011;
-    const double thicknessAem = 0.000105;
-    const double permSelCem = 0.9;
-    const double permSelAem = 0.9;
-    const double transCem = 0.95;
-    const double transAem = 0.95;
-    const double transIonConc = 0.491;
-    const double transIonDil = 0.509;
-    const double saltDiffCem = 1e-12;
-    const double saltDiffAem = 1e-12;
-    const double saltDiffConc = 1.84e-9;
-    const double saltDiffDil = 1.84e-9;
-    const double waterPermCem = 7.79e-11 / 3600.0;
-    const double waterPermAem = 6.29e-11 / 3600.0;
-    const double vantHoffNumber = 2.0;
-    const double molweightH20 = 0.018;
-    const double molweightH20gMol = 18.01528;
-    const double densityH2O = 1000.0;
-    const double densityH2OGm3 = 1000.0 * 1000.0;
-    const double densityManure = 1000.0;
-    const double viscosityManure = 1e-3;
-    const double waterTransNumber = 6.0 + 8.0;
-    const double osmoticCoeff = 1.0;
-    const double resBlank = 2.5e-5;
-    const double resCem = 2.5e-4;
-    const double resAem = 1.8e-4;
-    const double conducConcentrate = 149.6e-4;
-    const double conducDilute = 149.6e-4;
-    const double costElec = 0.08147;
+    const auto name=ScenarioNames::SCENARIO1;
+    const int n1=static_cast<int>(this->first_stage_IX.size()), n2=static_cast<int>(this->second_stage_IX.size());
+    const int per_copy=n2/static_cast<int>(this->scenario_names.size());
 
-    const double flowFeed = 192555.0 / (1000.0 * 24.0 * 60.0 * 60.0);
-    const double concFeed = 1366.0;
-    const double molNFeed = flowFeed * concFeed / molweightN;
-    const double molWFeed = flowFeed * (densityH2OGm3 - concFeed) / molweightH20gMol;
+    this->X[name].resize(n1+n2);
+    for (auto& v : this->X[name]) v.set(&this->DAG[name]);
+    const mc::FFVar* y=this->X[name].data();
+    const mc::FFVar* x=y+n1;
 
-    const double scaleFacFlowByUnit[4] = {
-        0.0,
-        5.388e-06,
-        5.388e-06,
-        5.388e-06
-    };
-    const double scaleFacConcByUnit[4] = {
-        0.0,
-        3.967e+02,
-        3.967e+02,
-        3.967e+02
-    };
+    std::vector<mc::FFVar> g;
+    Rows rows{g};
+    addNetwork(y,x,rows);
+    mc::FFVar objective=0.0;
+    for (int t=0;t<3;t++) objective+=this->probability*addUnit(t,y,x,x+t*per_copy+NET,rows);
 
-    const int firstStageCount = static_cast<int>(this->first_stage_IX.size());
-    // second_stage_IX is already the full combined size after convertToCentralizedModel()
-    const int totalSecondStageCount = static_cast<int>(this->second_stage_IX.size());
-    const int secondStageCount = totalSecondStageCount / static_cast<int>(this->scenario_names.size());
-
-    this->X[ScenarioNames::SCENARIO1].resize(firstStageCount + totalSecondStageCount);
-    for (int i = 0; i < firstStageCount + totalSecondStageCount; ++i) {
-        this->X[ScenarioNames::SCENARIO1][i].set(&this->DAG[ScenarioNames::SCENARIO1]);
-    }
-
-    auto& vars = this->X[ScenarioNames::SCENARIO1];
-
-    mc::FFVar& molNStream1 = vars[0];
-    mc::FFVar& molWStream1 = vars[1];
-    mc::FFVar& molNStream2 = vars[2];
-    mc::FFVar& molWStream2 = vars[3];
-    mc::FFVar& molNStream3 = vars[4];
-    mc::FFVar& molWStream3 = vars[5];
-    mc::FFVar& molNStream4 = vars[6];
-    mc::FFVar& molWStream4 = vars[7];
-    mc::FFVar& molNStream5 = vars[8];
-    mc::FFVar& molWStream5 = vars[9];
-    mc::FFVar& molNStream6 = vars[10];
-    mc::FFVar& molWStream6 = vars[11];
-    mc::FFVar& molNStream7 = vars[12];
-    mc::FFVar& molWStream7 = vars[13];
-    mc::FFVar& molNStream8 = vars[14];
-    mc::FFVar& molWStream8 = vars[15];
-
-    std::vector<mc::FFVar> constraints;
-
-
-    auto addEqualityConstraint = [&](const mc::FFVar& expr) {
-        constraints.push_back(expr);
-        constraints.push_back(-expr);
-    };
-    auto addLessEqualConstraint = [&](const mc::FFVar& expr) {
-        constraints.push_back(expr);
-    };
-
-    addEqualityConstraint(molNStream1 - molNFeed - molNStream6);
-    addEqualityConstraint(molWStream1 - molWFeed - molWStream6);
-    addEqualityConstraint(molNStream4 - molNStream3 - molNStream8);
-    addEqualityConstraint(molWStream4 - molWStream3 - molWStream8);
-
-    addLessEqualConstraint(molNStream2 - 400.0 * (molweightH20gMol / molweightN / 1e6) * molWStream2);
-    addLessEqualConstraint(30000.0 * (molweightH20gMol / molweightN / 1e6) * molWStream7 - molNStream7);
-
-    addLessEqualConstraint(molNStream1 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream1 * molweightH20gMol);
-    addLessEqualConstraint(molNStream2 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream2 * molweightH20gMol);
-    addLessEqualConstraint(molNStream3 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream3 * molweightH20gMol);
-    addLessEqualConstraint(molNStream4 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream4 * molweightH20gMol);
-    addLessEqualConstraint(molNStream5 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream5 * molweightH20gMol);
-    addLessEqualConstraint(molNStream6 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream6 * molweightH20gMol);
-    addLessEqualConstraint(molNStream7 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream7 * molweightH20gMol);
-    addLessEqualConstraint(molNStream8 * (densityH2OGm3 - 40000*molweightN) - 40000 * molWStream8 * molweightH20gMol);
-
-    mc::FFVar objective = 0.0;
-
-    for (size_t scenarioIndex = 0; scenarioIndex < this->scenario_names.size(); ++scenarioIndex) {
-        const int unitIdx = static_cast<int>(scenarioIndex) + 1;
-        const int secondStageStart = firstStageCount + static_cast<int>(scenarioIndex) * secondStageCount;
-
-        mc::FFVar& current = vars[secondStageStart + 0];
-        mc::FFVar& flowSplit = vars[secondStageStart + 1];
-        mc::FFVar& memLength = vars[secondStageStart + 2];
-        mc::FFVar& memWidth = vars[secondStageStart + 3];
-        mc::FFVar& thicknessConcentrate = vars[secondStageStart + 4];
-        mc::FFVar& thicknessDilute = vars[secondStageStart + 5];
-        mc::FFVar& flowOutConcentrateNd = vars[secondStageStart + 6];
-        mc::FFVar& flowOutDiluteNd = vars[secondStageStart + 7];
-        mc::FFVar& concOutConcentrateNd = vars[secondStageStart + 8];
-        mc::FFVar& concOutDiluteNd = vars[secondStageStart + 9];
-        mc::FFVar& voltCellPair = vars[secondStageStart + 10];
-        mc::FFVar& resConcentrate = vars[secondStageStart + 11];
-        mc::FFVar& resDilute = vars[secondStageStart + 12];
-        mc::FFVar& voltNonOhmicCem = vars[secondStageStart + 13];
-        mc::FFVar& voltNonOhmicAem = vars[secondStageStart + 14];
-        mc::FFVar& capex = vars[secondStageStart + 15];
-        mc::FFVar& opex1 = vars[secondStageStart + 16];
-        mc::FFVar& opex2 = vars[secondStageStart + 17];
-        // mc::FFVar& ratioCurrentILimCem   = vars[secondStageStart + 19];  // replaces auxConcDilCem
-        // mc::FFVar& ratioCurrentILimAem   = vars[secondStageStart + 20];  // replaces auxConcDilAem
-
-        const double scaleFacFlow = scaleFacFlowByUnit[unitIdx];
-        const double scaleFacConc = scaleFacConcByUnit[unitIdx];
-
-        mc::FFVar flowInED, concInED;
-        if (unitIdx == 1) {
-            flowInED = (molNStream1 * molweightN + molWStream1 * molweightH20gMol) / densityH2OGm3;
-            concInED = molNStream1 * densityH2OGm3 / (molNStream1 * molweightN + molWStream1 * molweightH20gMol);
-        } else if (unitIdx == 2) {
-            flowInED = (molNStream4 * molweightN + molWStream4 * molweightH20gMol) / densityH2OGm3;
-            concInED = molNStream4 * densityH2OGm3 / (molNStream4 * molweightN + molWStream4 * molweightH20gMol);
-        } else {
-            flowInED = (molNStream5 * molweightN + molWStream5 * molweightH20gMol) / densityH2OGm3;
-            concInED = molNStream5 * densityH2OGm3 / (molNStream5 * molweightN + molWStream5 * molweightH20gMol);
-        }
-
-        mc::FFVar flowInConc = flowSplit * flowInED / numCells;
-        mc::FFVar flowInDil = (1.0 - flowSplit) * flowInED / numCells;
-
-        mc::FFVar uConc = 0.5 * (flowOutConcentrateNd * scaleFacFlow + flowInConc) / (memWidth * thicknessConcentrate);
-        mc::FFVar uDil = 0.5 * (flowOutDiluteNd * scaleFacFlow + flowInDil) / (memWidth * thicknessDilute);
-
-        mc::FFVar reConc = densityManure * (flowOutConcentrateNd * scaleFacFlow + flowInConc) / (memWidth * viscosityManure);
-        mc::FFVar reDil = densityManure * (flowOutDiluteNd * scaleFacFlow + flowInDil) / (memWidth * viscosityManure);
-
-        mc::FFVar avgConcConc = 0.5 * (concOutConcentrateNd * scaleFacConc + concInED);
-        mc::FFVar avgConcDil = 0.5 * (concOutDiluteNd * scaleFacConc + concInED);
-
-        mc::FFVar condFlux = (transCem - (1.0 - transAem)) * (current / (memLength * memWidth * faraday));
-        mc::FFVar diffFluxAem = -(saltDiffAem / thicknessAem) * (avgConcConc - avgConcDil);
-        mc::FFVar diffFluxCem = -(saltDiffCem / thicknessCem) * (avgConcConc - avgConcDil);
-        mc::FFVar fluxIonsTotal = condFlux + diffFluxAem + diffFluxCem;
-
-        mc::FFVar osmWaterFluxAem = waterPermAem * vantHoffNumber * rg * temp * (osmoticCoeff * avgConcConc - osmoticCoeff * avgConcDil);
-        mc::FFVar osmWaterFluxCem = waterPermCem * vantHoffNumber * rg * temp * (osmoticCoeff * avgConcConc - osmoticCoeff * avgConcDil);
-        mc::FFVar eosmWaterFlux = waterTransNumber * fluxIonsTotal * molweightH20 / densityH2O;
-        mc::FFVar fluxWaterTotal = osmWaterFluxAem + osmWaterFluxCem + eosmWaterFlux;
-
-        addEqualityConstraint(resConcentrate * conducConcentrate * avgConcConc - thicknessConcentrate);
-        addEqualityConstraint(resDilute * conducDilute * avgConcDil - thicknessDilute);
-
-
-
-        addEqualityConstraint(exp(voltNonOhmicCem * faraday / (permSelCem * rg * temp)) * avgConcDil- avgConcConc);
-        addEqualityConstraint(exp(voltNonOhmicAem * faraday / (permSelAem * rg * temp)) * avgConcDil - avgConcConc);
-
-
-
-        addEqualityConstraint(flowOutConcentrateNd - (flowInConc / scaleFacFlow) -
-            (fluxWaterTotal * memLength * memWidth / scaleFacFlow) -
-            ((molweightNh4Cl * 0.001 / densityH2O) * fluxIonsTotal * memLength * memWidth / scaleFacFlow));
-
-        addEqualityConstraint(flowOutDiluteNd - (flowInDil / scaleFacFlow) +
-            (fluxWaterTotal * memLength * memWidth / scaleFacFlow) +
-            ((molweightNh4Cl * 0.001 / densityH2O) * fluxIonsTotal * memLength * memWidth / scaleFacFlow));
-
-        addEqualityConstraint((flowOutConcentrateNd * concOutConcentrateNd) -
-            (flowInConc * concInED) / (scaleFacFlow * scaleFacConc) -
-            fluxIonsTotal * memLength * memWidth / (scaleFacFlow * scaleFacConc));
-
-        addEqualityConstraint((flowOutDiluteNd * concOutDiluteNd) -
-            (flowInDil * concInED) / (scaleFacFlow * scaleFacConc) +
-            fluxIonsTotal * memLength * memWidth / (scaleFacFlow * scaleFacConc));
-
-        addEqualityConstraint(voltCellPair - (voltNonOhmicCem + voltNonOhmicAem) -
-            (resConcentrate + resDilute + resCem + resAem) * (current / (memLength * memWidth)));
-
-        addEqualityConstraint(capex - (6800.0 * memLength * memWidth + 2.0 * 100.0 * (numCells - 2.0) * memLength * memWidth));
-
-        addEqualityConstraint(opex1 - costElec * (24.0 * 1e-3) *
-            (resBlank * current / (memLength * memWidth) + numCells * voltCellPair) * current * daysOperation);
-
-        mc::FFVar flowOutConc = flowOutConcentrateNd * scaleFacFlow;
-        mc::FFVar flowOutDil = flowOutDiluteNd * scaleFacFlow;
-        addEqualityConstraint(opex2 - costElec * (24.0 * 1e-3) * numCells * daysOperation * (
-            densityManure * (1400.0 / reConc) * memLength * pow(uConc, 2.0) / (4.0 * thicknessConcentrate) * ((flowOutConc + flowInConc) / 2.0) +
-            densityManure * (104.5 / pow(reDil, 0.37)) * memLength * pow(uDil, 2.0) / (4.0 * thicknessDilute) * ((flowOutDil + flowInDil) / 2.0)));
-
-
-        if (unitIdx == 1) {
-            addEqualityConstraint(molNStream2 - flowOutDiluteNd * (scaleFacFlow * numCells) * concOutDiluteNd * scaleFacConc);
-            addEqualityConstraint(molWStream2 - flowOutDiluteNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutDiluteNd * scaleFacConc * molweightN) / molweightH20gMol);
-            addEqualityConstraint(molNStream3 - flowOutConcentrateNd * (scaleFacFlow * numCells) * concOutConcentrateNd * scaleFacConc);
-            addEqualityConstraint(molWStream3 - flowOutConcentrateNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutConcentrateNd * scaleFacConc * molweightN) / molweightH20gMol);
-        }
-
-        if (unitIdx == 2) {
-            addEqualityConstraint(molNStream5 - flowOutConcentrateNd * (scaleFacFlow * numCells) * concOutConcentrateNd * scaleFacConc);
-            addEqualityConstraint(molWStream5 - flowOutConcentrateNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutConcentrateNd * scaleFacConc * molweightN) / molweightH20gMol);
-            addEqualityConstraint(molNStream6 - flowOutDiluteNd * (scaleFacFlow * numCells) * concOutDiluteNd * scaleFacConc);
-            addEqualityConstraint(molWStream6 - flowOutDiluteNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutDiluteNd * scaleFacConc * molweightN) / molweightH20gMol);
-        }
-
-        if (unitIdx == 3) {
-            addEqualityConstraint(molNStream7 - flowOutConcentrateNd * (scaleFacFlow * numCells) * concOutConcentrateNd * scaleFacConc);
-            addEqualityConstraint(molWStream7 - flowOutConcentrateNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutConcentrateNd * scaleFacConc * molweightN) / molweightH20gMol);
-            addEqualityConstraint(molNStream8 - flowOutDiluteNd * (scaleFacFlow * numCells) * concOutDiluteNd * scaleFacConc);
-            addEqualityConstraint(molWStream8 - flowOutDiluteNd * (scaleFacFlow * numCells) * (densityH2OGm3 - concOutDiluteNd * scaleFacConc * molweightN) / molweightH20gMol);
-        }
-
-        objective += this->probability * (capex + opex1 + opex2 );
-    }
-
-    std::vector<mc::FFVar> functions;
-
-    functions.push_back(objective);
-    functions.insert(functions.end(), constraints.begin(), constraints.end());
-    this->F[ScenarioNames::SCENARIO1] = functions;
-    this->full_model_built = true;
+    std::vector<mc::FFVar> functions{objective};
+    functions.insert(functions.end(),g.begin(),g.end());
+    this->F[name]=functions;
 }
 
 Ipopt::SmartPtr<STModel> EDUnits_nocp::clone() {
